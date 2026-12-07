@@ -179,6 +179,25 @@ const CW_FILTER='';   // fetch ALL colourways; menswear vs womenswear decided in
 function canonPo(p){let s=String(p||'').replace(/\s+/g,'').trim();if(!s)return'';return /^PO/i.test(s)?s.replace(/^PO-?/i,'PO-'):s;}
 
 async function fetchCwPage(offset){const fq=CW_FIELDS.map(f=>`fields%5B%5D=${f}`).join('&');const url=`https://api.airtable.com/v0/${AT_BASE}/${CW_TABLE}?pageSize=100&returnFieldsByFieldId=true&cellFormat=string&timeZone=Europe%2FLondon&userLocale=en-gb&${fq}${CW_FILTER?'&filterByFormula='+encodeURIComponent(CW_FILTER):''}${offset?'&offset='+encodeURIComponent(offset):''}`;for(let a=0;a<4;a++){const r=await fetch(url,{headers:{'Authorization':`Bearer ${S.apiKey}`}});if(r.status===429&&a<3){await new Promise(x=>setTimeout(x,1500*(a+1)));continue;}if(!r.ok)throw new Error(`AT colourway ${r.status}: ${await r.text()}`);return r.json();}}
+// SAMPLE COMMENTS SENT DATES - read from the Samples table (the live source since the Critical Path was retired).
+// Per colourway record and sample round: the LATEST Comments Sent Date among that colourway's Samples rows of that Sample Type.
+//   INCLUDED Sample Type -> WIP column: 1st Sample -> 1ST, 2nd Sample -> 2ND, 3rd Sample -> 3RD, PP Sample -> PP,
+//                                       2nd PP Sample -> 2ND PP, Shoot Sample -> SHOOT (each "... SAMPLE COMMENTS SENT DATE").
+//   EXCLUDED (no WIP column): 4th Sample, 5th Sample, 3rd PP Sample, 2nd Shoot Sample, 3rd Shoot Sample, Original Sample,
+//            Strike Off, Lab Dip, Bulk Fabric, Trims, Packaging, Other, any other type, blank type.
+//   EXCLUDED rows: blank Comments Sent Date; no linked colourway.
+//   No fallback to the old CP-era dates on the Colourway: no Samples date -> the cell is left blank.
+const SMP_TABLE='tblahMWY1bOmvtma0';
+const SMP_F={type:'fldsZzO1KvxyTwKm9',csd:'fldpFif1MKh10Fh1C',cw:'fldbWxEy7UTfEcbGk'};
+const SMP_ROUND={'1st Sample':'csd1','2nd Sample':'csd2','3rd Sample':'csd3','PP Sample':'csdpp','2nd PP Sample':'csd2pp','Shoot Sample':'csdshoot'};
+async function fetchSampleComments(onProgress){const map={};let off=null,n=0;const fq=Object.values(SMP_F).map(f=>`fields%5B%5D=${f}`).join('&');
+  do{const url=`https://api.airtable.com/v0/${AT_BASE}/${SMP_TABLE}?pageSize=100&returnFieldsByFieldId=true&cellFormat=json&${fq}${off?'&offset='+encodeURIComponent(off):''}`;let d=null;
+    for(let a=0;a<4;a++){const r=await fetch(url,{headers:{'Authorization':`Bearer ${S.apiKey}`}});if(r.status===429&&a<3){await new Promise(x=>setTimeout(x,1500*(a+1)));continue;}if(!r.ok)throw new Error(`AT samples ${r.status}: ${(await r.text()).slice(0,200)}`);d=await r.json();break;}
+    if(!d)throw new Error('AT samples: rate limited, try again');
+    for(const rec of(d.records||[])){n++;const f=rec.fields||{};const t=f[SMP_F.type];const tn=(t&&typeof t==='object')?(t.name||''):String(t||'');const key=SMP_ROUND[tn];if(!key)continue;
+      const dt=String(f[SMP_F.csd]||'').slice(0,10);if(!/^\d{4}-\d{2}-\d{2}$/.test(dt))continue;
+      for(const id of(f[SMP_F.cw]||[])){const cid=(id&&typeof id==='object')?id.id:id;if(!cid)continue;const m=map[cid]||(map[cid]={});if(!m[key]||dt>m[key])m[key]=dt;}}
+    onProgress(n);off=d.offset||null;}while(off);return map;}
 async function fetchColourways(onProgress){const map={};let off=null,total=0;do{const d=await fetchCwPage(off);for(const r of(d.records||[])){const c=r.fields||{};const style=String(getAtVal(c[CW_F.style])||'').trim();if(!style)continue;const skuBase=style.split('-').slice(0,2).join('-');
   // keep EVERY colourway record. One code can have several records (counter sourcing / a second supplier), each with its own supplier and status.
   map[skuBase+'||'+r.id]={recId:r.id,skuBase,style,division:String(getAtVal(c[CW_F.div])||'').trim(),productStatus:String(getAtVal(c[CW_F.pstatus])||'').trim(),costStatus:String(getAtVal(c[CW_F.cstatus])||'').trim(),tier:String(getAtVal(c[CW_F.tier])||'').trim(),supplier:(normSupplier(getAtVal(c[CW_F.supEdit]))||normSupplier(getAtVal(c[CW_F.sup]))),colour:String(getAtVal(c[CW_F.colour])||'').trim(),name:String(getAtVal(c[CW_F.name])||'').trim(),tp:fmtDateStr(getAtVal(c[CW_F.tp])),stage:String(getAtVal(c[CW_F.stage])||'').trim(),shoot:String(getAtVal(c[CW_F.shoot])||'').trim(),mbf:String(getAtVal(c[CW_F.mbf])||'').trim(),rmonth:String(getAtVal(c[CW_F.rmonth])||'').trim()};total++;}onProgress(total);off=d.offset||null;}while(off);return map;}
@@ -365,13 +384,13 @@ function hasPrevRow(uPlus,row){if(!uPlus||!uPlus.data)return false;const rb=_sku
 //   • Every live Airtable PO becomes a row: the one matching the CP line shows on that line; all
 //     others (extra POs, or POs whose SKU isn't on the CP) become their own RESTOCK rows under
 //     their own Airtable factory.
-function buildAllWipRows(cwMap,atData){
+function buildAllWipRows(cwMap,atData,smpMap){
   const bySupplier={};
   const ensureSup=sup=>{if(!bySupplier[sup])bySupplier[sup]={nr:[],rs:[],removed:[]};return bySupplier[sup];};
   const stat=info=>info.line_status||info.po_status||'PO SENT';
   const typeOf=info=>{const t=(info.po_type||'').toLowerCase();if(t.includes('repeat'))return'RESTOCK';if(t.includes('mix'))return'MIX';return'NEW RELEASE';};
   const costApp=cw=>{const s=((cw&&cw.costStatus)||'').trim();if(!s)return'';if(s==='Approved')return'YES';if(s==='Not Approved')return'NO';if(s==='Can be approved - in negotiation')return'IN NEGOTIATION';if(s==='Flagged')return'FLAGGED';return s.toUpperCase();};   // Approved->YES, Not Approved->NO, In negotiation / Flagged shown as-is, blank->blank, any new value shown verbatim
-  const mkRow=(type,cw,info,po,atStatus,amber)=>({type,isRestock:false,sku:(cw&&cw.style)||(cw&&cw.skuBase)||'',skuBase:(cw&&cw.skuBase)||'',supplier:(cw&&cw.supplier)||'',po:po||'',atPo:po||'',name:(cw&&cw.name)||(info&&info.product_title)||'',colour:(cw&&cw.colour)||(info&&info.colour)||'',mbf:(cw&&cw.mbf)||'',stage:(cw&&cw.stage)||'',shoot:(cw&&cw.shoot)||'',tp:(cw&&cw.tp)||'',cost:(info&&info.cost)||'',costApproved:costApp(cw),csd1:'',csd2:'',csd3:'',csdpp:'',tier:(cw&&cw.tier)||'',release:(info&&info.release)||(cw&&cw.rmonth)||'',tab:'',atStatus:atStatus||'',atStatusType:amber?'amber':'normal',poSent:(info&&info.po_sent_date)||'',bulkSpec:(info&&info.bulk_spec_approval)||'',bulkFab:(info&&info.bulk_fabric_approval)||'',qcDate:(info&&info.qc_date)||'',handover:(info&&info.approved_handover_date)||''});
+  const mkRow=(type,cw,info,po,atStatus,amber)=>({type,isRestock:false,sku:(cw&&cw.style)||(cw&&cw.skuBase)||'',skuBase:(cw&&cw.skuBase)||'',supplier:(cw&&cw.supplier)||'',po:po||'',atPo:po||'',name:(cw&&cw.name)||(info&&info.product_title)||'',colour:(cw&&cw.colour)||(info&&info.colour)||'',mbf:(cw&&cw.mbf)||'',stage:(cw&&cw.stage)||'',shoot:(cw&&cw.shoot)||'',tp:(cw&&cw.tp)||'',cost:(info&&info.cost)||'',costApproved:costApp(cw),csd1:'',csd2:'',csd3:'',csdpp:'',csd2pp:'',csdshoot:'',...csdFor(cw),tier:(cw&&cw.tier)||'',release:(info&&info.release)||(cw&&cw.rmonth)||'',tab:'',atStatus:atStatus||'',atStatusType:amber?'amber':'normal',poSent:(info&&info.po_sent_date)||'',bulkSpec:(info&&info.bulk_spec_approval)||'',bulkFab:(info&&info.bulk_fabric_approval)||'',qcDate:(info&&info.qc_date)||'',handover:(info&&info.approved_handover_date)||''});
   const _excl=cw=>((cw&&cw.division)||'').toLowerCase()===OTHER_DIV;        // the other division -> never on this WIP
   const isDev=cw=>{const p=(cw.productStatus||'').toLowerCase();return p!=='approved'&&p!=='cancelled';};
   const isCxl=cw=>(cw.productStatus||'').toLowerCase()==='cancelled';
@@ -379,6 +398,12 @@ function buildAllWipRows(cwMap,atData){
   const byCode={};for(const cw of Object.values(cwMap))(byCode[cw.skuBase]=byCode[cw.skuBase]||[]).push(cw);
   // The colourway record behind a PO: same supplier first, then not-cancelled before cancelled
   const pickCw=(skuBase,sup)=>{const recs=byCode[skuBase]||[];if(!recs.length)return null;const rank=cw=>(sup&&cw.supplier===sup?0:2)+(isCxl(cw)?1:0);return recs.slice().sort((a,b)=>rank(a)-rank(b))[0];};
+  // COMMENTS SENT DATES for a New Release / Mix row (Restock rows carry none):
+  //   every colourway record with this code AND this row's factory (dual sampling / counter sourcing rows each keep their own);
+  //   if no record has this factory, the record the row was built from; no record at all -> none. Latest date per round.
+  const csdFor=cw=>{if(!cw)return{};const sup=cw.supplier||'UNASSIGNED';const same=(byCode[cw.skuBase]||[]).filter(r=>(r.supplier||'UNASSIGNED')===(sup||'UNASSIGNED'));const use=same.length?same:(cw.recId?[cw]:[]);
+    const o={};for(const r of use){const m=(smpMap||{})[r.recId]||{};for(const[k,v] of Object.entries(m))if(!o[k]||v>o[k])o[k]=v;}
+    for(const k of Object.keys(o))o[k]=fmtDateStr(o[k]);return o;};
   // Supplier each live PO files under: the PO's own supplier, else its colourway's supplier, else UNASSIGNED
   const poSup=(skuBase,info)=>(info.supplier?normSupplier(info.supplier):'')||((pickCw(skuBase,'')||{}).supplier)||'UNASSIGNED';
   const liveAt={};for(const[skuBase,pos] of Object.entries(atData.skuPoMap))for(const info of Object.values(pos))liveAt[skuBase+'||'+poSup(skuBase,info)]=true;
@@ -570,7 +595,7 @@ async function writeSupplierWip(supplierName,nrRows,rsRows,removedRows,uPlus,sta
     const atAmber=row.atStatusType==='amber';wc(CI['AIRTABLE POs & STATUS'],row.atStatus||null,atAmber?af(AMBER_F):baseFill,atAmber?{color:{argb:AMBER_T},size:9,name:'Arial'}:null,{horizontal:'left',vertical:'top',wrapText:true});
     wc(CI['TP SEND DATE'],isRS?null:(row.tp||null),null,null,{horizontal:'left',vertical:'middle',wrapText:true});
     const _sampLo=CI['1ST SAMPLE FABRIC / COLOUR'],_sampHi=CI['SHOOT SAMPLE COMMENTS SENT DATE'];
-    const csdMap={};csdMap[CI['1ST SAMPLE COMMENTS SENT DATE']]=row.csd1||null;csdMap[CI['2ND SAMPLE COMMENTS SENT DATE']]=row.csd2||null;csdMap[CI['3RD SAMPLE COMMENTS SENT DATE']]=row.csd3||null;csdMap[CI['PP SAMPLE COMMENTS SENT DATE']]=row.csdpp||null;
+    const csdMap={};csdMap[CI['1ST SAMPLE COMMENTS SENT DATE']]=row.csd1||null;csdMap[CI['2ND SAMPLE COMMENTS SENT DATE']]=row.csd2||null;csdMap[CI['3RD SAMPLE COMMENTS SENT DATE']]=row.csd3||null;csdMap[CI['PP SAMPLE COMMENTS SENT DATE']]=row.csdpp||null;csdMap[CI['2ND PP SAMPLE COMMENTS SENT DATE']]=row.csd2pp||null;csdMap[CI['SHOOT SAMPLE COMMENTS SENT DATE']]=row.csdshoot||null;
     for(const fc of FIXED_COLS){const ci=fc.ci;if(ci<_sampLo||ci>_sampHi)continue;if(fc.t==='static')wStatic(ci,fc.h);else wc(ci,csdMap[ci]||null,null,null,{horizontal:'left',vertical:'middle',wrapText:true});}
     wc(CI['SHOOT SAMPLE STATUS'],isRS?null:(row.shoot||null),null,null,{horizontal:'left',vertical:'middle',wrapText:true});
     wc(CI['SAMPLE STAGE'],isRS?null:(row.stage||null),null,null,{horizontal:'left',vertical:'middle',wrapText:true});
@@ -750,7 +775,10 @@ async function runBuild(){
     log(`  ${Object.keys(S.atData.skuPoMap).length} SKU bases with live POs`,'ok');setProgress(30);
     S.buildState='building';render();
     log('Building WIP rows...');
-    const bySupplier=buildAllWipRows(cwMap,S.atData);
+    log('Fetching sample comments-sent dates...');
+    S.smpMap=await fetchSampleComments(n=>{});
+    log(`  ${Object.keys(S.smpMap).length} colourways with comments-sent dates`,'ok');
+    const bySupplier=buildAllWipRows(cwMap,S.atData,S.smpMap);
     const sups=Object.keys(bySupplier).sort();
     log(`  ${sups.length} supplier files to generate`,'ok');
     S.supplierCheck=checkSuppliers(S.cwMap,S.atData);setProgress(40);
