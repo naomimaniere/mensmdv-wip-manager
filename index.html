@@ -113,6 +113,11 @@ const FIXED_COLS=[
   {ci:37,h:'QC DATE',w:13,t:'sys'},{ci:38,h:'SUPPLIER QC DATE',w:16,t:'static'},
   {ci:39,h:'APPROVED HANDOVER DATE',w:17,t:'sys'},{ci:40,h:'PRODUCT TIER',w:14,t:'sys'},{ci:41,h:'STATUS',w:24,t:'static'},
 ];
+// Columns removed per division (every other column is kept). Remaining columns are renumbered in order.
+//   Menswear: TIERED PRICING (supplier-filled, used on 3 of 232 rows in the 4-9 Dec 2026 returns) - removed Dec 2026.
+//   Womenswear: none.
+const DROP_COLS=new Set(IS_MENS?['TIERED PRICING']:[]);
+{const kept=FIXED_COLS.filter(f=>!DROP_COLS.has(f.h));FIXED_COLS.length=0;kept.forEach((f,i)=>FIXED_COLS.push({...f,ci:i+1}));}
 const N_FIXED=FIXED_COLS.length;
 const CI=Object.fromEntries(FIXED_COLS.map(f=>[f.h,f.ci]));   // header -> column index (robust to layout changes)
 
@@ -168,11 +173,19 @@ async function fetchAtPage(filter,offset){const fq=AT_FIELDS.map(f=>`fields%5B%5
 async function fetchAtPrefix(prefix,onPage){const recs=[];let offset=null;while(true){const d=await fetchAtPage(`LEFT({SKU as Text},${prefix.length})="${prefix}"`,offset);recs.push(...(d.records||[]));onPage(recs.length);offset=d.offset||null;if(!offset)break;}return recs;}
 // ═══ AIRTABLE SOURCE (CP retired — built from Colourway + PO Lines) ═══
 const CW_TABLE='tbldcGvSio4TWx3Z1';
-const CW_F={style:'fldceg12jnLzcR0LN',div:'fldSChEgFuUEfXhKk',pstatus:'fld2HECaH9N5EMbxK',cstatus:'fldQKWaBfD34XSAaZ',tier:'fldbwG8EVOnJjBKTQ',sup:'fldpUnO5YiXtI7QUG',supEdit:'fldnkx3BcE1YStOht',colour:'fldYEV4ZqUX8cpb4k',name:'fld4Baglz1B7ezadu',tp:'fldcBZgvx7bD6ZZMH',stage:'fldcz5oBsPXRoUwr9',shoot:'fldJotJVtFfAa3Dpn',mbf:'fldpMQzosbKDSSkUi',rmonth:'fldiwDmbVrwrbnp4y'};
+const CW_F={style:'fldceg12jnLzcR0LN',div:'fldSChEgFuUEfXhKk',pstatus:'fld2HECaH9N5EMbxK',cstatus:'fldQKWaBfD34XSAaZ',tier:'fldbwG8EVOnJjBKTQ',sup:'fldpUnO5YiXtI7QUG',supEdit:'fldnkx3BcE1YStOht',colour:'fldYEV4ZqUX8cpb4k',name:'fld4Baglz1B7ezadu',tp:'fldcBZgvx7bD6ZZMH',stage:'fldo2XgMPevCsW1sc',shoot:'fldzME94yaLNhsfWS',mbf:'fldpMQzosbKDSSkUi',rmonth:'fldiwDmbVrwrbnp4y'};
 // SUPPLIER per colourway row — every case named:
 //   Supplier (edit) on the colourway filled  -> that factory (this row's own factory; dual sampling / counter sourcing rows share a code but each has its own)
 //   Supplier (edit) blank                    -> the Style's Supplier (lookup through Sample Number)
 //   both blank                               -> UNASSIGNED (shown in Not on the WIP / UNASSIGNED file)
+// SAMPLE STAGE column <- Colourway "Sample Status" (fldo2XgMPevCsW1sc, single select: Design Stage / Tech Pack Stage / 1st-5th Fit / PP / 2nd-4th PP / Shoot / Complete).
+//   Blank Sample Status -> blank cell. Restock rows -> blank (unchanged).
+//   NOT used any more: "Sampling Stage" rollup (per-sample progress such as "Complete, Awaiting fit" - it feeds Current Position, not the WIP).
+// SHOOT SAMPLE STATUS column <- Colourway "Shoot Sample Status" (fldzME94yaLNhsfWS), a lookup of Samples > Sample Status
+//   INCLUDED: Samples rows with Sample Type = "Shoot Sample" only (Approved / Approved with comments / Revisions required / Cancelled / On hold / Rejected / Recieved).
+//   EXCLUDED: 2nd Shoot Sample, 3rd Shoot Sample and every other sample type. Two Shoot Sample rows -> both statuses, comma separated.
+//   No Shoot Sample row -> blank cell. Restock rows -> blank (unchanged).
+//   NOT used any more: "Shoot Tracking" text field (Womenswear keeps DHL tracking numbers there - it was never a status).
 const CW_FIELDS=Object.values(CW_F);
 // Division rule is an "is NOT" so untagged / Men's / Unisex all surface (anomalies never silently drop).
 const CW_FILTER='';   // fetch ALL colourways; menswear vs womenswear decided in the build by Sampling Division
@@ -339,7 +352,7 @@ async function readPrevWip(file){
         else{const txt=readCellText(row.getCell(col));if(txt)sv[fc.h]=fmtMaybeDate(txt);}
       }
       if(Object.keys(sv).length>0)staticData[rowKey]=sv;
-      const fixed={};for(let c=1;c<=N_FIXED;c++){const raw=row.getCell(c).value;if(raw&&typeof raw==='object'&&Array.isArray(raw.richText)){fixed[c]=raw;}else{const txt=readCellText(row.getCell(c));if(txt!=='')fixed[c]=fmtMaybeDate(txt);}}
+      const fixed={};for(const fc of FIXED_COLS){const c=colByHdr[fc.h];if(!c)continue;const raw=row.getCell(c).value;if(raw&&typeof raw==='object'&&Array.isArray(raw.richText)){fixed[fc.ci]=raw;}else{const txt=readCellText(row.getCell(c));if(txt!=='')fixed[fc.ci]=fmtMaybeDate(txt);}}
       meta[rowKey]={sku,colour,name:readCellText(row.getCell(nameC)),release:readCellText(row.getCell(relC)),atStatus:atVal,type:readCellText(row.getCell(1)),fixed};
     });
     console.log('[WIP] Total rows keyed:',rowCount,'data keys:',Object.keys(data).length);
@@ -589,7 +602,7 @@ async function writeSupplierWip(supplierName,nrRows,rsRows,removedRows,uPlus,sta
     const isRS=row.isRestock;
     wc(CI['TYPE'],isRS?'RESTOCK':'NEW RELEASE',isRS?af(PURPLE_F):baseFill,{bold:true,color:{argb:isRS?PURPLE_T:'FF1E40AF'},size:9,name:'Arial'},{horizontal:'center',vertical:'middle',wrapText:true});
     wc(CI['RELEASE'],row.release,null,null,{horizontal:'left',vertical:'middle',wrapText:true});wc(CI['SKU'],sku);wc(CI['PRODUCT NAME'],row.name);wc(CI['COLOUR'],row.colour,null,null,{horizontal:'left',vertical:'middle',wrapText:true});wc(CI['MBF FABRIC CODE'],isRS?null:row.mbf,null,null,{horizontal:'left',vertical:'middle',wrapText:true});wc(CI['COST ($)'],row.cost,null,null,{horizontal:'left',vertical:'middle',wrapText:true});
-    wStatic(CI['TIERED PRICING'],'TIERED PRICING');
+    if(CI['TIERED PRICING'])wStatic(CI['TIERED PRICING'],'TIERED PRICING');
     if(row.costApproved==='YES')wc(CI['COST APPROVED?'],'YES',af(GREEN_F),{bold:true,color:{argb:GREEN_T},size:9,name:'Arial'},{horizontal:'center',vertical:'middle',wrapText:true});else if(row.costApproved==='NO')wc(CI['COST APPROVED?'],'NO',af('FFFCE4EC'),{bold:true,color:{argb:RED_T},size:9,name:'Arial'},{horizontal:'center',vertical:'middle',wrapText:true});else if(row.costApproved)wc(CI['COST APPROVED?'],row.costApproved,af(AMBER_F),{bold:true,color:{argb:AMBER_T},size:9,name:'Arial'},{horizontal:'center',vertical:'middle',wrapText:true});else wc(CI['COST APPROVED?'],null,null,null,{horizontal:'center',vertical:'middle'});
     wc(CI['PO NUMBER'],isRS?null:(row.po||null),null,null,{horizontal:'left',vertical:'middle',wrapText:true});
     const atAmber=row.atStatusType==='amber';wc(CI['AIRTABLE POs & STATUS'],row.atStatus||null,atAmber?af(AMBER_F):baseFill,atAmber?{color:{argb:AMBER_T},size:9,name:'Arial'}:null,{horizontal:'left',vertical:'top',wrapText:true});
